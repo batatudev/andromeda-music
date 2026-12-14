@@ -12,6 +12,16 @@ from PySide6.QtGui import QDrag, QPainter, QPixmap, QPen, QColor
 
 from config import THEME
 
+_GRIP_PIXMAP_CACHE = {}
+
+def _get_grip_pixmap():
+    color = THEME.get("text_muted", "#888888")
+    pix = _GRIP_PIXMAP_CACHE.get(color)
+    if pix is None:
+        pix = qta.icon('fa5s.grip-vertical', color=color).pixmap(16, 16)
+        _GRIP_PIXMAP_CACHE[color] = pix
+    return pix
+
 class DragDropContainer(QWidget):
     drop_occurred = Signal(int, int)
 
@@ -107,7 +117,7 @@ class DragHandle(QLabel):
         super().__init__()
         self.index = index
         self.parent_item = parent_item
-        self.setPixmap(qta.icon('fa5s.grip-vertical', color=THEME["text_muted"]).pixmap(16, 16))
+        self.setPixmap(_get_grip_pixmap())
         self.setFixedSize(20, 40)
         self.setAlignment(Qt.AlignCenter)
         self.setCursor(Qt.OpenHandCursor)

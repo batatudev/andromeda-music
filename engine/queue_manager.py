@@ -13,7 +13,10 @@ class QueueManager(QObject):
     Dedykowany menedżer kolejki odtwarzania.
     Zarządza listą utworów, aktywnym indeksem oraz trybami losowania i pętli.
     """
-    queue_updated = Signal()
+    queue_reset = Signal()
+    song_added = Signal(object)
+    song_moved = Signal(int, int)
+    song_removed = Signal(int)
     queue_cleared = Signal()
     loop_mode_changed = Signal(bool)
     shuffle_mode_changed = Signal(bool)
@@ -38,14 +41,20 @@ class QueueManager(QObject):
             return self.queue[self.idx + 1]
         return None
 
+    def set_active_index(self, index):
+        if 0 <= index < len(self.queue):
+            self.idx = index
+            return True
+        return False
+
     def set_queue(self, songs, start_idx=0):
         self.queue = list(songs)
         self.idx = start_idx
-        self.queue_updated.emit()
+        self.queue_reset.emit()
 
     def add(self, song):
         self.queue.append(song)
-        self.queue_updated.emit()
+        self.song_added.emit(song)
 
     def clear(self):
         self.queue = []
@@ -64,7 +73,7 @@ class QueueManager(QObject):
             random.shuffle(q_copy)
             self.queue = [current_song] + q_copy
             self.idx = 0
-            self.queue_updated.emit()
+            self.queue_reset.emit()
 
     def handle_drop(self, old_idx, target_idx):
         if not (0 <= old_idx < len(self.queue)):
@@ -78,12 +87,21 @@ class QueueManager(QObject):
         song = self.queue.pop(old_idx)
         self.queue.insert(target_idx, song)
 
-        if current_playing and current_playing in self.queue:
-            self.idx = self.queue.index(current_playing)
+        if current_playing is not None:
+            found_idx = next(
+                (i for i, item in enumerate(self.queue) if item is current_playing),
+                -1
+            )
+            if found_idx == -1 and current_playing in self.queue:
+                found_idx = self.queue.index(current_playing)
+            if found_idx != -1:
+                self.idx = found_idx
 
-        self.queue_updated.emit()
+        self.song_moved.emit(old_idx, target_idx)
 
     def play_next(self, index):
+        if not (0 <= index < len(self.queue)):
+            return
         if self.idx < 0:
             target_idx = 0
         else:
@@ -100,7 +118,8 @@ class QueueManager(QObject):
             self.idx -= 1
         elif target_idx <= self.idx < index:
             self.idx += 1
-        self.queue_updated.emit()
+        if index != target_idx:
+            self.song_moved.emit(index, target_idx)
 
     def remove(self, index):
         """
@@ -116,7 +135,7 @@ class QueueManager(QObject):
         if index < self.idx:
             self.queue.pop(index)
             self.idx -= 1
-            self.queue_updated.emit()
+            self.song_removed.emit(index)
             return False, False
         elif index == self.idx:
             self.queue.pop(index)
@@ -128,11 +147,11 @@ class QueueManager(QObject):
                     self.clear()
                     return False, True
                 else:
-                    self.queue_updated.emit()
+                    self.song_removed.emit(index)
                     return True, False
         else:
             self.queue.pop(index)
-            self.queue_updated.emit()
+            self.song_removed.emit(index)
             return False, False
 
     def advance(self):

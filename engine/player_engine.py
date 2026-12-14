@@ -33,7 +33,10 @@ class PlayerEngine(QObject):
     state_changed = Signal(bool)
     position_changed = Signal(int)
     duration_changed = Signal(int)
-    queue_updated = Signal()
+    queue_reset = Signal()
+    song_added = Signal(object)
+    song_moved = Signal(int, int)
+    song_removed = Signal(int)
     queue_cleared = Signal()
     loading_changed = Signal(bool)
     volume_changed = Signal(int)
@@ -68,7 +71,10 @@ class PlayerEngine(QObject):
         self.video_download_manager = VideoDownloadManager()
         self.audio_download_manager = AudioDownloadManager(self.client)
 
-        self.queue_mgr.queue_updated.connect(self.queue_updated.emit)
+        self.queue_mgr.queue_reset.connect(self.queue_reset.emit)
+        self.queue_mgr.song_added.connect(self.song_added.emit)
+        self.queue_mgr.song_moved.connect(self.song_moved.emit)
+        self.queue_mgr.song_removed.connect(self.song_removed.emit)
         self.queue_mgr.queue_cleared.connect(self.queue_cleared.emit)
         self.queue_mgr.loop_mode_changed.connect(self.loop_mode_changed.emit)
         self.queue_mgr.shuffle_mode_changed.connect(self.shuffle_mode_changed.emit)
@@ -526,6 +532,10 @@ class PlayerEngine(QObject):
     def play_list(self, songs, start_idx):
         self.queue_mgr.set_queue(songs, start_idx)
         self.play_current()
+
+    def play_queue_index(self, index):
+        if self.queue_mgr.set_active_index(index):
+            self.play_current()
 
     def add_to_queue(self, song):
         self.queue_mgr.add(song)

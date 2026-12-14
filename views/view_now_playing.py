@@ -340,6 +340,15 @@ class NowPlayingWidget(QFrame):
         self.queue_layout.setContentsMargins(0, 10, 0, 10)
         self.queue_scroll.setWidget(self.queue_content)
 
+        self._queue_build_id = 0
+        self._queue_building = False
+        self._pending_queue_data = None
+        self._queue_handlers = None
+        self._queue_loader = None
+        self._queue_client = None
+        self._active_queue_idx = -1
+        self._bg_blur_dirty = False
+
         qf_layout.addWidget(self.queue_scroll)
 
         self.main_layout.addLayout(self.left_layout, 3)
@@ -353,40 +362,54 @@ class NowPlayingWidget(QFrame):
 
         self.update_video_settings()
 
+    def showEvent(self, e):
+        super().showEvent(e)
+        if getattr(self, '_bg_blur_dirty', False):
+            self._bg_blur_dirty = False
+            self.update_video_settings()
+        if getattr(self, '_pending_queue_data', None) is not None:
+            songs, handlers, loader, client = self._pending_queue_data
+            self._pending_queue_data = None
+            self.update_queue(songs, self._active_queue_idx, handlers, loader, client)
+
     def hideEvent(self, e):
         self.breath_anim.stop()
         self.breath_restore_anim.stop()
         self.crossfade_anim.stop()
         super().hideEvent(e)
 
-    def update_queue(self, songs, active_idx, handlers, loader, client):
-        v_bar = self.queue_scroll.verticalScrollBar()
-        old_val = v_bar.value()
+    def _clear_queue_widgets(self):
+        self.queue_content.setUpdatesEnabled(False)
+        try:
+            while self.queue_layout.count():
+                item = self.queue_layout.takeAt(0)
+                if item.widget():
+                    item.widget().hide()
+                    item.widget().deleteLater()
+            self.queue_content.setMinimumHeight(0)
+        finally:
+            self.queue_content.setUpdatesEnabled(True)
 
-        while self.queue_layout.count():
-            item = self.queue_layout.takeAt(0)
-            if item.widget():
-                item.widget().hide()
-                item.widget().deleteLater()
-
-        for i, s in enumerate(songs):
-            item = SongItem(
-                s,
-                active=(i == active_idx),
-                is_queue=True,
-                queue_index=i,
-                compact_mode=True
-            )
+    def _create_queue_item(self, song, index, active, handlers, loader, client):
+        item = SongItem(
+            song,
+            active=active,
+            is_queue=True,
+            queue_index=index,
+            compact_mode=True,
+            parent=self.queue_content
+        )
+        if handlers:
             if 'play' in handlers:
-                item.clicked.connect(lambda song, idx=i: handlers['play'](idx))
+                item.clicked.connect(lambda _song, w=item: handlers['play'](w.queue_index))
             if 'fav' in handlers:
                 item.fav_clicked.connect(handlers['fav'])
             if 'play_next' in handlers:
-                item.play_next_clicked.connect(lambda s_d, idx=i: handlers['play_next'](idx))
+                item.play_next_clicked.connect(lambda _s, w=item: handlers['play_next'](w.queue_index))
             if 'add_to_playlist' in handlers:
                 item.add_to_playlist_clicked.connect(handlers['add_to_playlist'])
             if 'remove' in handlers:
-                item.remove_clicked.connect(lambda s_d, idx=i: handlers['remove'](idx))
+                item.remove_clicked.connect(lambda _s, w=item: handlers['remove'](w.queue_index))
             if 'artist' in handlers:
                 item.artist_clicked.connect(handlers['artist'])
             if 'album' in handlers:
@@ -398,13 +421,206 @@ class NowPlayingWidget(QFrame):
             if 'save_image' in handlers:
                 item.save_image_clicked.connect(handlers['save_image'])
 
-            self.queue_layout.addWidget(item)
-            if s.cover_id and loader and client:
-                loader.load(client.get_cover_art_url(s.cover_id), item)
+        if song.cover_id and loader and client:
+            loader.load(client.get_cover_art_url(song.cover_id), item)
+        return item
 
-        QTimer.singleShot(0, lambda: self.queue_scroll.verticalScrollBar().setValue(old_val))
+    def update_queue(self, songs, active_idx, handlers, loader, client):
+        self._queue_build_id += 1
+        build_id = self._queue_build_id
+        self._queue_handlers = handlers
+        self._queue_loader = loader
+        self._queue_client = client
+        self._active_queue_idx = active_idx
+
+        songs_list = list(songs) if songs else []
+        v_bar = self.queue_scroll.verticalScrollBar()
+        old_val = v_bar.value()
+
+        self._clear_queue_widgets()
+
+        if not songs_list:
+            self._queue_building = False
+            self._pending_queue_data = None
+            return
+
+        if not self.isVisible():
+            self._queue_building = False
+            self._pending_queue_data = (songs_list, handlers, loader, client)
+            return
+
+        self._pending_queue_data = None
+        self._queue_building = True
+
+        count = len(songs_list)
+        spacing = max(0, self.queue_layout.spacing())
+        margins = self.queue_layout.contentsMargins()
+        target_h = margins.top() + margins.bottom() + count * 65 + max(0, count - 1) * spacing
+        self.queue_content.setMinimumHeight(target_h)
+        self.queue_content.resize(self.queue_content.width(), target_h)
+
+        self._render_queue_chunk(build_id, songs_list, 0, old_val, chunk_size=14)
+
+    def _render_queue_chunk(self, build_id, songs, offset, old_val, chunk_size=8):
+        if build_id != self._queue_build_id:
+            return
+
+        end = min(offset + chunk_size, len(songs))
+        self.queue_content.setUpdatesEnabled(False)
+        try:
+            for i in range(offset, end):
+                item = self._create_queue_item(
+                    songs[i],
+                    i,
+                    i == self._active_queue_idx,
+                    self._queue_handlers,
+                    self._queue_loader,
+                    self._queue_client
+                )
+                self.queue_layout.addWidget(item)
+            self.queue_layout.activate()
+        finally:
+            self.queue_content.setUpdatesEnabled(True)
+
+        if end < len(songs):
+            QTimer.singleShot(
+                16,
+                lambda bid=build_id, s=songs, nxt=end, ov=old_val: self._render_queue_chunk(bid, s, nxt, ov, chunk_size=8)
+            )
+        else:
+            self._queue_building = False
+            self.queue_content.setMinimumHeight(0)
+            if old_val > 0:
+                QTimer.singleShot(
+                    0,
+                    lambda ov=old_val: self.queue_scroll.verticalScrollBar().setValue(
+                        min(ov, self.queue_scroll.verticalScrollBar().maximum())
+                    )
+                )
+
+    def move_queue_item(self, old_idx, new_idx, active_idx):
+        self._active_queue_idx = active_idx
+
+        if self._pending_queue_data is not None:
+            songs = self._pending_queue_data[0]
+            if 0 <= old_idx < len(songs) and 0 <= new_idx < len(songs):
+                song = songs.pop(old_idx)
+                songs.insert(new_idx, song)
+                return True
+            return False
+
+        if self._queue_building:
+            return False
+
+        count = self.queue_layout.count()
+        if not (0 <= old_idx < count and 0 <= new_idx < count):
+            return False
+        if old_idx == new_idx:
+            self.sync_active_index(active_idx)
+            return True
+
+        v_bar = self.queue_scroll.verticalScrollBar()
+        old_val = v_bar.value()
+
+        self.queue_content.setUpdatesEnabled(False)
+        try:
+            layout_item = self.queue_layout.takeAt(old_idx)
+            w = layout_item.widget() if layout_item else None
+            if w is None:
+                return False
+            self.queue_layout.insertWidget(new_idx, w)
+
+            lo = min(old_idx, new_idx)
+            hi = max(old_idx, new_idx)
+            for i in range(lo, hi + 1):
+                it = self.queue_layout.itemAt(i)
+                widget = it.widget() if it else None
+                if isinstance(widget, SongItem):
+                    widget.queue_index = i
+                    widget.set_active(i == active_idx)
+        finally:
+            self.queue_content.setUpdatesEnabled(True)
+
+        if v_bar.value() != old_val:
+            v_bar.setValue(old_val)
+        return True
+
+    def remove_queue_item(self, index, active_idx):
+        self._active_queue_idx = active_idx
+
+        if self._pending_queue_data is not None:
+            songs = self._pending_queue_data[0]
+            if 0 <= index < len(songs):
+                songs.pop(index)
+                return True
+            return False
+
+        if self._queue_building:
+            return False
+
+        count = self.queue_layout.count()
+        if not (0 <= index < count):
+            return False
+
+        v_bar = self.queue_scroll.verticalScrollBar()
+        old_val = v_bar.value()
+
+        self.queue_content.setUpdatesEnabled(False)
+        try:
+            layout_item = self.queue_layout.takeAt(index)
+            if layout_item and layout_item.widget():
+                layout_item.widget().hide()
+                layout_item.widget().deleteLater()
+
+            new_count = self.queue_layout.count()
+            for i in range(index, new_count):
+                it = self.queue_layout.itemAt(i)
+                widget = it.widget() if it else None
+                if isinstance(widget, SongItem):
+                    widget.queue_index = i
+                    widget.set_active(i == active_idx)
+
+            if 0 <= active_idx < index:
+                it = self.queue_layout.itemAt(active_idx)
+                widget = it.widget() if it else None
+                if isinstance(widget, SongItem):
+                    widget.set_active(True)
+        finally:
+            self.queue_content.setUpdatesEnabled(True)
+
+        if old_val > 0:
+            v_bar.setValue(min(old_val, v_bar.maximum()))
+        return True
+
+    def append_queue_item(self, song, active_idx, handlers, loader, client):
+        self._active_queue_idx = active_idx
+        self._queue_handlers = handlers or self._queue_handlers
+        self._queue_loader = loader or self._queue_loader
+        self._queue_client = client or self._queue_client
+
+        if self._pending_queue_data is not None:
+            self._pending_queue_data[0].append(song)
+            return True
+
+        if self._queue_building:
+            return False
+
+        idx = self.queue_layout.count()
+        item = self._create_queue_item(
+            song,
+            idx,
+            idx == active_idx,
+            self._queue_handlers,
+            self._queue_loader,
+            self._queue_client
+        )
+        self.queue_layout.addWidget(item)
+        return True
 
     def sync_active_index(self, active_idx):
+        self._active_queue_idx = active_idx
+        if self._pending_queue_data is not None:
+            return
         for i in range(self.queue_layout.count()):
             item = self.queue_layout.itemAt(i)
             if item and item.widget() and isinstance(item.widget(), SongItem):
@@ -588,7 +804,10 @@ class NowPlayingWidget(QFrame):
                     and self._cached_blur_val == blur_val
                 ):
                     self.bg_label.setPixmap(self._cached_blurred_pixmap)
+                elif not self.isVisible():
+                    self._bg_blur_dirty = True
                 else:
+                    self._bg_blur_dirty = False
                     if blur_val <= 0:
                         self._cached_blurred_pixmap = self.raw_pixmap
                         self._cached_blur_raw = self.raw_pixmap

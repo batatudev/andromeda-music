@@ -89,7 +89,10 @@ class MainWindow(QMainWindow):
         self.engine.state_changed.connect(self._on_state_changed)
         self.engine.position_changed.connect(self._on_position_changed)
         self.engine.duration_changed.connect(self._on_duration_changed)
-        self.engine.queue_updated.connect(self._on_queue_updated)
+        self.engine.queue_reset.connect(self._on_queue_updated)
+        self.engine.song_added.connect(self._on_queue_song_added)
+        self.engine.song_moved.connect(self._on_queue_song_moved)
+        self.engine.song_removed.connect(self._on_queue_song_removed)
         self.engine.queue_cleared.connect(self._on_queue_cleared)
         self.engine.video_ready_to_show.connect(self._show_video_layer)
         self.engine.loading_changed.connect(self._on_loading_changed)
@@ -820,26 +823,55 @@ class MainWindow(QMainWindow):
     def _on_duration_changed(self, d):
         self.player_bar.update_duration(d)
 
+    def _get_queue_handlers(self):
+        if not hasattr(self, '_cached_queue_handlers'):
+            self._cached_queue_handlers = {
+                'play': self.engine.play_queue_index,
+                'fav': self._handle_song_fav,
+                'play_next': self.engine.queue_play_next,
+                'add_to_playlist': self._show_playlist_dialog,
+                'remove': self.engine.queue_remove,
+                'artist': self.router.show_details,
+                'album': self.router.show_details,
+                'set_custom_cover': self._set_custom_album_cover,
+                'reset_custom_cover': self._reset_custom_album_cover,
+                'save_image': self._save_image_to_file
+            }
+        return self._cached_queue_handlers
+
     def _on_queue_updated(self):
         self._queue_update_timer.start()
 
+    def _on_queue_song_moved(self, old_idx, new_idx):
+        if self._queue_update_timer.isActive():
+            return
+        if not self.now_playing_view.move_queue_item(old_idx, new_idx, self.engine.idx):
+            self._on_queue_updated()
+
+    def _on_queue_song_removed(self, index):
+        if self._queue_update_timer.isActive():
+            return
+        if not self.now_playing_view.remove_queue_item(index, self.engine.idx):
+            self._on_queue_updated()
+
+    def _on_queue_song_added(self, song):
+        if self._queue_update_timer.isActive():
+            return
+        ok = self.now_playing_view.append_queue_item(
+            song,
+            self.engine.idx,
+            self._get_queue_handlers(),
+            self.loader,
+            self.client
+        )
+        if not ok:
+            self._on_queue_updated()
+
     def _actual_queue_updated(self):
-        handlers = {
-            'play': lambda idx: self.engine.play_list(self.engine.queue, idx),
-            'fav': self._handle_song_fav,
-            'play_next': lambda idx: self.engine.queue_play_next(idx),
-            'add_to_playlist': self._show_playlist_dialog,
-            'remove': lambda idx: self.engine.queue_remove(idx),
-            'artist': self.router.show_details,
-            'album': self.router.show_details,
-            'set_custom_cover': self._set_custom_album_cover,
-            'reset_custom_cover': self._reset_custom_album_cover,
-            'save_image': self._save_image_to_file
-        }
         self.now_playing_view.update_queue(
             self.engine.queue,
             self.engine.idx,
-            handlers,
+            self._get_queue_handlers(),
             self.loader,
             self.client
         )

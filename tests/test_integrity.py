@@ -140,6 +140,139 @@ class IntegrityTestSuite:
         self.assert_equal(qm.idx, 0, "QueueManager: po shuffle grający utwór ma indeks 0")
         self.assert_equal(qm.current_song().item_id, "s2", "QueueManager: shuffle zachowuje grający utwór na początku")
 
+        # Test nowych sygnałów inkrementalnych i set_active_index
+        events = []
+        qm2 = QueueManager()
+        qm2.queue_reset.connect(lambda: events.append(("reset",)))
+        qm2.song_added.connect(lambda s: events.append(("added", s.item_id)))
+        qm2.song_moved.connect(lambda a, b: events.append(("moved", a, b)))
+        qm2.song_removed.connect(lambda i: events.append(("removed", i)))
+        qm2.queue_cleared.connect(lambda: events.append(("cleared",)))
+
+        qm2.set_queue([s1, s2, s3, s4], start_idx=1)
+        self.assert_equal(events[-1], ("reset",), "QueueManager: set_queue emituje queue_reset")
+
+        events.clear()
+        self.assert_true(qm2.set_active_index(2), "QueueManager: set_active_index ustawia poprawny indeks")
+        self.assert_equal(qm2.idx, 2, "QueueManager: idx zaktualizowany przez set_active_index")
+        self.assert_equal(events, [], "QueueManager: set_active_index nie emituje przebudowy kolejki")
+        self.assert_true(not qm2.set_active_index(99), "QueueManager: set_active_index odrzuca indeks spoza zakresu")
+
+        qm2.handle_drop(3, 0)
+        self.assert_equal(events[-1], ("moved", 3, 0), "QueueManager: handle_drop w górę emituje song_moved(3, 0)")
+        self.assert_equal(qm2.idx, 3, "QueueManager: śledzenie idx po przesunięciu przed aktywny")
+
+        qm2.handle_drop(0, 2)
+        self.assert_equal(events[-1], ("moved", 0, 2), "QueueManager: handle_drop w dół emituje song_moved(0, 2)")
+
+        qm2.play_next(0)
+        self.assert_equal(events[-1], ("moved", 0, 3), "QueueManager: play_next emituje song_moved z finalnym indeksem")
+
+        qm2.add(s1)
+        self.assert_equal(events[-1], ("added", "s1"), "QueueManager: add emituje song_added")
+
+        qm2.remove(0)
+        self.assert_equal(events[-1], ("removed", 0), "QueueManager: remove emituje song_removed")
+
+        # Śledzenie tożsamości przy duplikatach DTO w kolejce
+        dup_a = Song({"id": "same_id", "title": "Dup"})
+        dup_b = Song({"id": "same_id", "title": "Dup"})
+        qm_dup = QueueManager()
+        qm_dup.set_queue([dup_a, s2, dup_b], start_idx=2)
+        qm_dup.handle_drop(0, 1)
+        self.assert_equal(qm_dup.idx, 2, "QueueManager: zachowanie tożsamości aktywnego duplikatu po drop")
+
+    def test_now_playing_incremental_queue_ui(self):
+        print("\n--- 2B. TEST INKREMENTALNEGO UI KOLEJKI (NowPlayingWidget) ---")
+        from ui.theme_manager import theme_manager
+        theme_manager.reload_theme()
+        from views.view_now_playing import NowPlayingWidget
+        from ui.components import SongItem
+
+        w = NowPlayingWidget()
+        w.resize(1000, 700)
+        w.show()
+        app.processEvents()
+
+        played_indices = []
+        removed_indices = []
+        play_next_indices = []
+        handlers = {
+            "play": lambda idx: played_indices.append(idx),
+            "remove": lambda idx: removed_indices.append(idx),
+            "play_next": lambda idx: play_next_indices.append(idx),
+        }
+
+        songs = [Song({"id": f"nq_{i}", "title": f"Track {i}", "artist": "Artist"}) for i in range(40)]
+        w.update_queue(songs, 5, handlers, None, None)
+        while w._queue_building:
+            app.processEvents()
+
+        self.assert_equal(w.queue_layout.count(), 40, "NowPlayingWidget: chunked update_queue utworzył 40 wierszy")
+
+        # Zachowujemy referencję do przenoszonego widżetu, aby potwierdzić brak przebudowy
+        moved_widget = w.queue_layout.itemAt(10).widget()
+        ok_move = w.move_queue_item(10, 2, 5)
+        self.assert_true(ok_move, "NowPlayingWidget: move_queue_item w górę zwrócił True")
+        self.assert_true(
+            w.queue_layout.itemAt(2).widget() is moved_widget,
+            "NowPlayingWidget: przeniesiono dokładnie ten sam widżet SongItem bez przebudowy"
+        )
+        self.assert_equal(moved_widget.queue_index, 2, "NowPlayingWidget: zaktualizowany queue_index po move w górę")
+        self.assert_equal(
+            w.queue_layout.itemAt(5).widget().property("active"),
+            "true",
+            "NowPlayingWidget: aktywny wiersz podświetlony na nowym indeksie"
+        )
+
+        # Kliknięcie i przyciski przeniesionego widżetu muszą używać aktualnego queue_index (2)
+        moved_widget.clicked.emit(moved_widget.song)
+        moved_widget.play_next_clicked.emit(moved_widget.song)
+        moved_widget.remove_clicked.emit(moved_widget.song)
+        self.assert_equal(played_indices[-1], 2, "NowPlayingWidget: clicked używa dynamicznego queue_index po przesunięciu")
+        self.assert_equal(play_next_indices[-1], 2, "NowPlayingWidget: play_next używa dynamicznego queue_index")
+        self.assert_equal(removed_indices[-1], 2, "NowPlayingWidget: remove używa dynamicznego queue_index")
+
+        # Przesunięcie w dół przez aktywny element (indeks 2 -> 8, aktywny był na 5, przesuwa się na 4)
+        ok_move_down = w.move_queue_item(2, 8, 4)
+        self.assert_true(ok_move_down, "NowPlayingWidget: move_queue_item w dół zwrócił True")
+        self.assert_equal(moved_widget.queue_index, 8, "NowPlayingWidget: queue_index po move w dół")
+        self.assert_equal(
+            w.queue_layout.itemAt(4).widget().property("active"),
+            "true",
+            "NowPlayingWidget: poprawny active po przesunięciu przez aktywny element"
+        )
+
+        # Usunięcie i dodanie pojedynczego elementu
+        ok_rem = w.remove_queue_item(0, 3)
+        self.assert_true(ok_rem and w.queue_layout.count() == 39, "NowPlayingWidget: remove_queue_item usunął dokładnie 1 element")
+        self.assert_equal(moved_widget.queue_index, 7, "NowPlayingWidget: reindeksacja po remove_queue_item")
+
+        extra_song = Song({"id": "nq_extra", "title": "Extra"})
+        ok_add = w.append_queue_item(extra_song, 3, handlers, None, None)
+        self.assert_true(ok_add and w.queue_layout.count() == 40, "NowPlayingWidget: append_queue_item dodał 1 element")
+        self.assert_equal(w.queue_layout.itemAt(39).widget().queue_index, 39, "NowPlayingWidget: indeks dodanego elementu")
+
+        # Test leniwego budowania kolejki gdy widok jest ukryty
+        w.hide()
+        app.processEvents()
+        w.update_queue(songs[:10], 1, handlers, None, None)
+        self.assert_equal(w.queue_layout.count(), 0, "NowPlayingWidget: ukryty widok odkłada budowanie widżetów")
+        w.sync_active_index(4)
+        w.show()
+        while w._queue_building or w._pending_queue_data is not None:
+            app.processEvents()
+        self.assert_equal(w.queue_layout.count(), 10, "NowPlayingWidget: showEvent buduje odłożoną kolejkę")
+        self.assert_equal(
+            w.queue_layout.itemAt(4).widget().property("active"),
+            "true",
+            "NowPlayingWidget: odłożona kolejka uwzględnia zaktualizowany active_idx"
+        )
+
+        w.hide()
+        w.deleteLater()
+        app.processEvents()
+
     def test_database_and_wal_mode(self):
         print("\n--- 3. TEST POŁĄCZEŃ SQLITE I TRYBU WAL (PathsManager) ---")
 
@@ -381,6 +514,7 @@ class IntegrityTestSuite:
 
         self.test_domain_models()
         self.test_queue_manager_logic()
+        self.test_now_playing_incremental_queue_ui()
         self.test_database_and_wal_mode()
         self.test_i18n_symmetry_and_fallbacks()
         self.test_subsonic_auth_protocol()

@@ -110,19 +110,8 @@ class SongItem(QFrame):
         self.img.setParent(self.img_container)
         self.img.move(0, 0)
 
-        self.cover_overlay = QFrame(self.img_container)
-        self.cover_overlay.setObjectName("SongCoverOverlay")
-        self.cover_overlay.setFixedSize(48, 48)
-        self.cover_overlay.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.cover_overlay.hide()
-
-        self.play_btn = QPushButton(get_cached_icon('fa5s.play', color=THEME["play_color"]), "", self.img_container)
-        self.play_btn.setObjectName("SongPlayBtn")
-        self.play_btn.setFixedSize(28, 28)
-        self.play_btn.setIconSize(QSize(12, 12))
-        self.play_btn.move(10, 10)
-        self.play_btn.hide()
-        self.play_btn.clicked.connect(lambda: self.clicked.emit(self.song))
+        self.cover_overlay = None
+        self.play_btn = None
 
         v_box = QVBoxLayout()
         v_box.setSpacing(2)
@@ -261,7 +250,7 @@ class SongItem(QFrame):
         self.btn_more.clicked.connect(self._show_context_menu)
         layout.addWidget(self.btn_more)
 
-        self.set_active(active)
+        self.setProperty("active", "true" if active else "false")
         self._update_dl_status_icon()
         self._connect_signals()
         self.destroyed.connect(self._disconnect_signals)
@@ -361,7 +350,24 @@ class SongItem(QFrame):
                 self.title_lbl.style().polish(self.title_lbl)
             self.update()
 
+    def _ensure_hover_controls(self):
+        if self.cover_overlay is None:
+            self.cover_overlay = QFrame(self.img_container)
+            self.cover_overlay.setObjectName("SongCoverOverlay")
+            self.cover_overlay.setFixedSize(48, 48)
+            self.cover_overlay.setAttribute(Qt.WA_TransparentForMouseEvents)
+            self.cover_overlay.hide()
+
+            self.play_btn = QPushButton(get_cached_icon('fa5s.play', color=THEME["play_color"]), "", self.img_container)
+            self.play_btn.setObjectName("SongPlayBtn")
+            self.play_btn.setFixedSize(28, 28)
+            self.play_btn.setIconSize(QSize(12, 12))
+            self.play_btn.move(10, 10)
+            self.play_btn.hide()
+            self.play_btn.clicked.connect(lambda: self.clicked.emit(self.song))
+
     def enterEvent(self, e):
+        self._ensure_hover_controls()
         self.cover_overlay.show()
         self.play_btn.show()
         self.play_btn.raise_()
@@ -369,8 +375,10 @@ class SongItem(QFrame):
         super().enterEvent(e)
 
     def leaveEvent(self, e):
-        self.cover_overlay.hide()
-        self.play_btn.hide()
+        if self.cover_overlay is not None:
+            self.cover_overlay.hide()
+        if self.play_btn is not None:
+            self.play_btn.hide()
         self.img.set_hover(False)
         super().leaveEvent(e)
 

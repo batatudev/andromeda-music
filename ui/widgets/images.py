@@ -119,8 +119,8 @@ class RoundedImage(QWidget):
         anim.setEndValue(1.05 if is_hover else 1.0)
         anim.start()
 
-    def set_image(self, pixmap, animate=True):
-        if pixmap and not pixmap.isNull() and is_navidrome_placeholder(pixmap):
+    def set_image(self, pixmap, animate=True, check_placeholder=False):
+        if check_placeholder and pixmap and not pixmap.isNull() and is_navidrome_placeholder(pixmap):
             self.pixmap_cache = None
         else:
             self.pixmap_cache = pixmap

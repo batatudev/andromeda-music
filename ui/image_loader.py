@@ -2,8 +2,8 @@ import os
 os.environ["QT_API"] = "pyside6"
 
 import time
-import threading
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse, parse_qs
 
 from PySide6.QtCore import QObject, QUrl, Signal, Qt
@@ -19,6 +19,7 @@ class AsyncImageLoader(QObject):
     Dekodowanie i skalowanie grafik odbywa się w tle z eliminacją fałszywych placeholderów serwera.
     """
     image_decoded = Signal(str, object, list, bool)
+    disk_image_decoded = Signal(str, object, bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -49,9 +50,11 @@ class AsyncImageLoader(QObject):
         self._custom_artists_files = set()
         self._custom_covers_files = set()
         self._covers_cache_files = set()
+        self._decode_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="img-decode")
         self.refresh_file_indexes()
 
         self.image_decoded.connect(self._on_image_decoded)
+        self.disk_image_decoded.connect(self._on_disk_image_decoded)
 
     def refresh_file_indexes(self):
         try:
@@ -86,68 +89,98 @@ class AsyncImageLoader(QObject):
         target_ref = weakref.ref(target)
 
         if url in self._ram_cache:
-            pix = self._ram_cache[url]
+            pix = self._ram_cache.pop(url)
+            self._ram_cache[url] = pix
             t = target_ref()
             if t:
                 t.set_image(pix, animate=False)
             return
-
-        try:
-            parsed = urlparse(url)
-            qs = parse_qs(parsed.query)
-            if 'id' in qs:
-                cover_id = qs['id'][0]
-                found_path = None
-                for ext in ['.jpg', '.jpeg', '.png']:
-                    fname = f"{cover_id}{ext}"
-                    if fname in self._custom_artists_files:
-                        found_path = os.path.join(self.custom_artists_dir, fname)
-                        break
-                    if fname in self._custom_covers_files:
-                        found_path = os.path.join(self.custom_covers_dir, fname)
-                        break
-
-                if not found_path:
-                    fname = f"{cover_id}.jpg"
-                    if fname in self._covers_cache_files:
-                        found_path = os.path.join(self.covers_cache_dir, fname)
-
-                if found_path and os.path.exists(found_path):
-                    reader = QImageReader(found_path)
-                    orig_size = reader.size()
-                    if orig_size.width() > 500 or orig_size.height() > 500:
-                        scaled_size = orig_size.scaled(500, 500, Qt.KeepAspectRatio)
-                        reader.setScaledSize(scaled_size)
-                    img = reader.read()
-                    if not img.isNull():
-                        if is_navidrome_placeholder(img):
-                            try:
-                                os.remove(found_path)
-                            except Exception:
-                                pass
-                        else:
-                            pix = QPixmap.fromImage(img)
-                            self._add_to_ram_cache(url, pix)
-                            t = target_ref()
-                            if t:
-                                t.set_image(pix, animate=False)
-                            return
-        except Exception:
-            pass
 
         if url in self._in_flight:
             if target_ref not in self._in_flight[url]:
                 self._in_flight[url].append(target_ref)
             return
 
+        found_path = self._find_local_cached_path(url)
+        if found_path:
+            self._in_flight[url] = [target_ref]
+            self._decode_executor.submit(self._decode_disk_task, url, found_path)
+            return
+
         self.queue.append((url, target_ref))
         self._process()
+
+    def _find_local_cached_path(self, url: str):
+        try:
+            parsed = urlparse(url)
+            qs = parse_qs(parsed.query)
+            if 'id' in qs:
+                cover_id = qs['id'][0]
+                for ext in ['.jpg', '.jpeg', '.png']:
+                    fname = f"{cover_id}{ext}"
+                    if fname in self._custom_artists_files:
+                        return os.path.join(self.custom_artists_dir, fname)
+                    if fname in self._custom_covers_files:
+                        return os.path.join(self.custom_covers_dir, fname)
+
+                fname = f"{cover_id}.jpg"
+                if fname in self._covers_cache_files:
+                    return os.path.join(self.covers_cache_dir, fname)
+        except Exception:
+            pass
+        return None
+
+    def _decode_disk_task(self, url: str, found_path: str):
+        try:
+            if os.path.exists(found_path):
+                reader = QImageReader(found_path)
+                orig_size = reader.size()
+                if orig_size.width() > 500 or orig_size.height() > 500:
+                    scaled_size = orig_size.scaled(500, 500, Qt.KeepAspectRatio)
+                    reader.setScaledSize(scaled_size)
+                img = reader.read()
+                if not img.isNull():
+                    if is_navidrome_placeholder(img):
+                        try:
+                            os.remove(found_path)
+                        except Exception:
+                            pass
+                    else:
+                        self.disk_image_decoded.emit(url, img, False)
+                        return
+        except Exception:
+            pass
+        self.disk_image_decoded.emit(url, None, True)
+
+    def _on_disk_image_decoded(self, url: str, img, fallback_to_network: bool):
+        target_refs = self._in_flight.pop(url, [])
+        if img is not None and not img.isNull():
+            pix = QPixmap.fromImage(img)
+            self._add_to_ram_cache(url, pix)
+            for target_ref in target_refs:
+                try:
+                    t = target_ref()
+                    if t:
+                        t.set_image(pix, animate=False)
+                except RuntimeError:
+                    pass
+            return
+
+        if fallback_to_network and target_refs:
+            for target_ref in target_refs:
+                if target_ref() is not None:
+                    self.queue.append((url, target_ref))
+            self._process()
 
     def _process(self):
         while self.queue and self.active_reqs < self.MAX_ACTIVE:
             url, target_ref = self.queue.pop(0)
             target = target_ref()
             if target is None:
+                continue
+            if url in self._in_flight:
+                if target_ref not in self._in_flight[url]:
+                    self._in_flight[url].append(target_ref)
                 continue
             self._in_flight[url] = [target_ref]
             self.active_reqs += 1
@@ -195,11 +228,7 @@ class AsyncImageLoader(QObject):
                 except Exception:
                     pass
 
-            threading.Thread(
-                target=decode_task,
-                args=(raw_bytes, url, target_refs, is_fast_cache),
-                daemon=True
-            ).start()
+            self._decode_executor.submit(decode_task, raw_bytes, url, target_refs, is_fast_cache)
 
         reply.deleteLater()
         self._process()
